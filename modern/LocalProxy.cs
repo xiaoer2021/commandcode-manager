@@ -298,10 +298,20 @@ internal static class ProxyProtocolAdapter {
       var msgs=Items(msgsObj).Select(Obj).ToList();
       bool changed=false;var sysParts=new List<string>();var result=new List<object>();var pending=new List<object>();
       var seen=new HashSet<string>(StringComparer.Ordinal);var used=new HashSet<string>(StringComparer.Ordinal);
-      Func<object,object> fixBlock=block=>{
-        var b=Obj(block);if(Text(b,"type")!="tool_result")return block;
-        string id=Text(b,"tool_use_id");
-        if(string.IsNullOrEmpty(id)||!seen.Contains(id)||!used.Add(id))return new Dictionary<string,object>{{"type","text"},{"text","(tool result omitted)"}};
+      Func<object,string,object> fixBlock=(block,role)=>{
+        var b=Obj(block);string type=Text(b,"type");
+        if(type=="tool_result"){
+          string id=Text(b,"tool_use_id");
+          if(string.IsNullOrEmpty(id)||Val(b,"content")==null||!seen.Contains(id)||!used.Add(id))return new Dictionary<string,object>{{"type","text"},{"text","(tool result omitted)"}};
+          return block;
+        }
+        if(type=="image"){
+          var src=Obj(Val(b,"source"));
+          string data=Text(src,"data");
+          if(Text(src,"type")!="base64"||string.IsNullOrEmpty(Text(src,"media_type"))||data.Length<8||data.Length%4!=0||!System.Text.RegularExpressions.Regex.IsMatch(data,@"^[A-Za-z0-9+/]+={0,2}$"))return null;
+          return block;
+        }
+        if(type=="text"&&role=="user"&&string.IsNullOrWhiteSpace(Text(b,"text")))return null;
         return block;
       };
       foreach(var m in msgs){
@@ -309,15 +319,19 @@ internal static class ProxyProtocolAdapter {
         foreach(object raw in Items(Val(m,"content"))){var b=Obj(raw);if(Text(b,"type")=="tool_use"){string id=Text(b,"id");if(!string.IsNullOrEmpty(id))seen.Add(id);}}
         if(role=="tool"){
           object block=new Dictionary<string,object>{{"type","tool_result"},{"tool_use_id",Text(m,"tool_call_id")},{"content",ContentText(Val(m,"content"))}};
-          object fixedBlock=fixBlock(block);if(!ReferenceEquals(fixedBlock,block))changed=true;pending.Add(fixedBlock);continue;
+          object fb=fixBlock(block,"user");if(fb==null){changed=true;continue;}if(!ReferenceEquals(fb,block))changed=true;pending.Add(fb);continue;
         }
         if(pending.Count>0){result.Add(new Dictionary<string,object>{{"role","user"},{"content",pending.ToArray()}});pending.Clear();}
         if(role=="system"||role=="developer"){sysParts.Add(ContentText(Val(m,"content")));changed=true;continue;}
         if(role!="user"&&role!="assistant"){var copy=new Dictionary<string,object>(m);copy["role"]="user";result.Add(copy);changed=true;continue;}
         object content=Val(m,"content");bool local=false;object[] blocks=null;
-        if(content is System.Collections.IEnumerable&&!(content is string)){
-          var list=Items(content).Select(Obj).ToArray();blocks=new object[list.Length];
-          for(int i=0;i<list.Length;i++){object fixedBlock=fixBlock(list[i]);if(!ReferenceEquals(fixedBlock,list[i])){blocks[i]=fixedBlock;local=true;}else blocks[i]=list[i];}
+        if(content is string){
+          if(string.IsNullOrWhiteSpace((string)content)){blocks=new object[]{new Dictionary<string,object>{{"type","text"},{"text","(empty content omitted)"}}};local=true;}
+        }else if(content is System.Collections.IEnumerable){
+          var list=Items(content).Select(Obj).ToArray();var kept=new List<object>();
+          foreach(var b in list){object fb=fixBlock(b,role);if(fb==null){local=true;continue;}if(!ReferenceEquals(fb,b)){local=true;kept.Add(fb);}else kept.Add(b);}
+          if(kept.Count==0){kept.Add(new Dictionary<string,object>{{"type","text"},{"text","(empty content omitted)"}});local=true;}
+          blocks=kept.ToArray();
         }
         if(local){var copy=new Dictionary<string,object>(m);copy["content"]=blocks;result.Add(copy);changed=true;continue;}
         result.Add(m);
